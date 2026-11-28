@@ -107,9 +107,13 @@ jobs:
               "$(asset_url "$asset")" -o "$release_dir/$asset"
           done
           (cd "$release_dir" && sha256sum --check --strict SHA256SUMS)
+          kernel_repo="${KERNEL_REPO#https://github.com/}"
+          kernel_repo="${kernel_repo%.git}"
+          modules_repo="${MODULES_REPO#https://github.com/}"
+          modules_repo="${modules_repo%.git}"
           jq -e \
-            --arg kernel_repo "${KERNEL_REPO#https://github.com/}" \
-            --arg modules_repo "${MODULES_REPO#https://github.com/}" \
+            --arg kernel_repo "$kernel_repo" \
+            --arg modules_repo "$modules_repo" \
             --arg toolchain_url "$TOOLCHAIN_URL" \
             '.schema == 1 and .arch == "arm64" and
              .kernel.repo == $kernel_repo and .kernel.ref == "seventeen" and

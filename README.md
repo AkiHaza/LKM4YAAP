@@ -8,7 +8,7 @@ This repository builds five loadable KernelSU modules against the YAAP OnePlus S
 - `kowx712.ko`: `KOWX712/KernelSU`
 - `backslashxx.ko`: `backslashxx/KernelSU`
 
-The workflow is `.github/workflows/build-lkm.yml`. Start it with **Actions -> Build YAAP KernelSU LKM -> Run workflow**. It follows the latest commits on the configured YAAP and KSU branches and uses the Floran clang-r596125 toolchain. The YAAP kernel is compiled once in a shared job, then each KSU fork runs in its own matrix job with `fail-fast` disabled, so a broken fork does not cancel the other builds. The GitHub Release is titled **Frieren Kernel Release** and contains every debug-stripped `.ko` that completed successfully; its notes and manifest show the YAAP kernel and each included KernelSU fork's commit hash. The Actions artifact retains `manifest.json`, `SHA256SUMS` and the effective YAAP config for build diagnostics.
+The workflow is `.github/workflows/build-lkm.yml`. Start it with **Actions -> Build YAAP KernelSU LKM -> Run workflow**. It downloads and verifies the latest published YAAP kernel build release from [AkiHaza/android_kernel_oneplus_sm8650](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases), then checks out the exact kernel and modules commits recorded in that release manifest. The LKM workflow reuses the released kernel build context instead of recompiling the kernel. Each KSU fork runs in its own matrix job with `fail-fast` disabled, so a broken fork does not cancel the other builds. The GitHub Release is titled **Frieren Kernel Release** and contains every debug-stripped `.ko` that completed successfully; its notes and manifest show the YAAP build release and the exact kernel and KSU commits. The Actions artifact retains `manifest.json`, `SHA256SUMS`, the effective YAAP config and the source kernel manifest for diagnostics.
 
 ## Loading the module
 
@@ -20,7 +20,7 @@ These are kernel modules, not Manager APKs. The Manager must match the fork's pr
 
 The module must be loaded by a kernel built from the same YAAP source revision, effective `.config`, generated headers, `Module.symvers`, compiler family and module-signature policy. A module built here is not a generic GKI module.
 
-The workflow keeps YAAP's `CONFIG_MODULE_SIG_PROTECT=y` by default. YAAP permits unsigned modules under this setting unless they violate its protected-symbol rules; it is not equivalent to `CONFIG_MODULE_SIG_FORCE=y`. Selecting `n` changes only the build configuration, not an already-installed boot kernel, and may produce a mismatched module. The workflow rejects `CONFIG_MODULE_SIG_ALL=y` and `CONFIG_MODULE_SIG_FORCE=y`, because the standalone modules are intentionally unsigned.
+The workflow uses the `CONFIG_MODULE_SIG_PROTECT=y` setting recorded by the selected YAAP build release. YAAP permits unsigned modules under this setting unless they violate its protected-symbol rules; it is not equivalent to `CONFIG_MODULE_SIG_FORCE=y`. The LKM workflow cannot override the released kernel configuration. The release context is checked to reject `CONFIG_MODULE_SIG_ALL=y` and `CONFIG_MODULE_SIG_FORCE=y`, because the standalone modules are intentionally unsigned.
 
 The workflow keeps YAAP's `CONFIG_MODVERSIONS=y`. The KernelSU LKMs need an
 empty `__versions` section: YAAP's module loader rejects a module with no
@@ -29,7 +29,7 @@ loaders relocate unresolved imports from kallsyms rather than providing CRCs.
 
 BakaSU is built with its tracepoint hook and with manual hook/SUSFS disabled. The YAAP source is not modified with the simonpunk SUSFS patch, so enabling BakaSU manual hook or SUSFS would not be a valid default for this tree.
 
-The modules repository is cloned from the latest `seventeen` revision for provenance. Its Android build metadata is not merged into the standalone kernel build; the LKM is compiled against the latest YAAP kernel tree and its exported symbols.
+The modules repository is checked out at the exact `seventeen` commit recorded in the YAAP build release manifest. Its Android build metadata is not merged into the kernel build; the LKM is compiled against the matching released headers, `Module.symvers` and exported symbols.
 
 ## Why this is not the DDK workflow
 
@@ -37,11 +37,11 @@ The upstream DDK workflows run inside a prebuilt `ddk-min` image against a stock
 KMI source tree. They are useful when the target kernel has the expected GKI ABI,
 but they do not build YAAP's vendor tree or its external modules. YAAP's
 `drivers/base/touchpanel_notify` path is a symlink into the sibling modules tree,
-so this workflow checks out both trees with those exact names, builds YAAP first,
-and only then builds each external LKM from the resulting headers and
-`Module.symvers`. This is required for YAAP's non-standard exported-symbol set.
-After building the YAAP kernel and its symbol table, the workflow prepares
-`modpost` for KernelSU's LKM loader. The official, Next, BakaSU, KOWX712,
+so this workflow checks out both source trees at the commits recorded in the YAAP
+release manifest. It restores the released generated headers and `Module.symvers`
+and builds each external LKM against that exact source and symbol set. This is
+required for YAAP's non-standard exported symbols. The workflow adjusts `modpost`
+for KernelSU's kallsyms-based loader. The official, Next, BakaSU, KOWX712,
 and backslashxx loaders resolve undefined kernel symbols from `/proc/kallsyms`
 before calling `init_module`; their modules therefore require an empty
 `__versions` section rather than CRC entries for imports. The workflow uses
@@ -58,14 +58,11 @@ cannot produce a generally loadable KernelSU LKM.
 KOWX712 additionally requires `KPROBES`, `EXT4_FS`, and
 `HAVE_SYSCALL_TRACEPOINTS` in the effective YAAP configuration.
 
-Every source clone first
-resolves `refs/heads/<branch>` with `git ls-remote` and verifies the checked-out
-commit, so each run uses the current tip of the selected YAAP and KernelSU
-branches. The workflow also applies a narrow compatibility fix for the current
-YAAP `certs/extract-cert.c` `key_pass` declaration bug. The other fixes address
-the toolchain `clang` directory mis-detection, the YAAP modules symlink, missing
-`modules_prepare`, and BakaSU's multi-manager tracepoint configuration. For
-backslashxx/KernelSU, older layouts receive a versioned ARM64 sucompat fix. If
+Each KSU source clone resolves `refs/heads/<branch>` with `git ls-remote` and verifies its checked-out commit. The YAAP kernel and modules source clones use the exact commits recorded in the verified build release manifest.
+
+The release supplies the generated headers, `Module.symvers`, `vmlinux` and host build tools; the workflow restores them beside those matching source trees and applies the external-module linker compatibility fix. BakaSU is built with its multi-manager tracepoint configuration.
+
+For backslashxx/KernelSU, older layouts receive a versioned ARM64 sucompat fix. If
 branch-link scanning cannot find the YAAP 6.1 call site, the already-installed
 64-bit syscall-table fallback is retained instead of being unconditionally
 restored. This allows `/system/bin/su` from 64-bit applications to reach

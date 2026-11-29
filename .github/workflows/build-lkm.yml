@@ -13,13 +13,6 @@ on:
         required: false
         default: true
         type: boolean
-      backslashxx_branch_link:
-        description: Enable backslashxx inline worker (disable to investigate CPU identity mismatch)
-        required: false
-        default: true
-        type: boolean
-
-
 permissions:
   contents: write
 
@@ -38,7 +31,6 @@ env:
   KSU_NEXT_REF: dev
   BAKASU_REF: main
   KOWX712_REF: master
-  BACKSLASHXX_REF: master
 
 jobs:
   metadata:
@@ -235,12 +227,6 @@ jobs:
             source_dir: kowx712
             module_dir: kernel
             module_file: kernelsu.ko
-          - variant: backslashxx
-            repo: https://github.com/backslashxx/KernelSU.git
-            ref: master
-            source_dir: backslashxx
-            module_dir: kernel
-            module_file: ksu.ko
     steps:
       - name: Checkout workflow and patches
         uses: actions/checkout@v4
@@ -350,48 +336,6 @@ jobs:
           echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
           echo "KSU_COMMIT=$expected_sha" >> "$GITHUB_ENV"
 
-      - name: Patch backslashxx ARM64 sucompat fallback
-        if: ${{ matrix.variant == 'backslashxx' }}
-        env:
-          BACKSLASHXX_BRANCH_LINK: ${{ inputs.backslashxx_branch_link }}
-        run: |
-          set -euxo pipefail
-          patch_file="$GITHUB_WORKSPACE/patches/backslashxx/0001-preserve-sucompat-syscall-fallback.patch"
-          worker_patch="$GITHUB_WORKSPACE/patches/backslashxx/0002-disable-arm64-branch-link-worker.patch"
-          source_file="$KSU_DIR/kernel/hook/branch_link_hook_arm64.c"
-          fallback_patch_name=""
-          if git -C "$KSU_DIR" apply --check "$patch_file"; then
-            git -C "$KSU_DIR" apply --whitespace=error "$patch_file"
-            grep -Fq 'int ret = -ENOENT;' "$source_file"
-            grep -Fq 'if (!ret) {' "$source_file"
-            fallback_patch_name=0001-preserve-sucompat-syscall-fallback
-            fallback_status=patched
-          else
-            python3 "$GITHUB_WORKSPACE/scripts/check-backslashxx-fallback.py" "$source_file"
-            fallback_status=upstream
-          fi
-          worker_patch_name=""
-          if [ "$BACKSLASHXX_BRANCH_LINK" = false ]; then
-            git -C "$KSU_DIR" apply --check "$worker_patch"
-            git -C "$KSU_DIR" apply --whitespace=error "$worker_patch"
-            if grep -Fq 'kthread_run(bl_hack_init_thread' "$source_file"; then
-              echo 'backslashxx branch-link worker is still enabled' >&2
-              exit 1
-            fi
-            grep -Fq 'syscall_table_ksud_hook_init();' "$source_file"
-            grep -Fq 'syscall_table_sucompat_enable();' "$source_file"
-            worker_patch_name=0002-disable-arm64-branch-link-worker
-          else
-            grep -Fq 'kthread_run(bl_hack_init_thread' "$source_file"
-          fi
-          git -C "$KSU_DIR" diff --check
-          {
-            echo "BACKSLASHXX_PATCH=$fallback_patch_name"
-            echo "BACKSLASHXX_FALLBACK=$fallback_status"
-            echo "BACKSLASHXX_WORKER_PATCH=$worker_patch_name"
-            echo "BACKSLASHXX_BRANCH_LINK=$BACKSLASHXX_BRANCH_LINK"
-          } >> "$GITHUB_ENV"
-
       - name: Build selected KernelSU LKM
         env:
           VARIANT: ${{ matrix.variant }}
@@ -401,7 +345,7 @@ jobs:
           set -euxo pipefail
           export PATH="$CLANG_BIN:$PATH"
           make_args=(
-            -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH"
+            -j"$(nproc)" -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH"
             LLVM=1 LLVM_IAS=1 M="$KSU_DIR/$MODULE_DIR"
             src="$KSU_DIR/$MODULE_DIR" CONFIG_KSU=m
           )
@@ -417,7 +361,6 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           MODULE_DIR: ${{ matrix.module_dir }}
           MODULE_FILE: ${{ matrix.module_file }}
-          BACKSLASHXX_BRANCH_LINK: ${{ inputs.backslashxx_branch_link }}
         run: |
           set -euxo pipefail
           export PATH="$CLANG_BIN:$PATH"
@@ -436,9 +379,7 @@ jobs:
           esac
           checker_source="$KSU_DIR/kernel/tools/check_symbol.c"
           if [ ! -s "$checker_source" ]; then
-            # backslashxx does not carry the checker; only that variant needs
-            # this fallback, so an official-source outage cannot block the
-            # other matrix children.
+            # Use the upstream checker if this fork does not include one.
             git clone --filter=blob:none --no-tags --depth=1 --single-branch \
               --branch "$KSU_REF" https://github.com/tiann/KernelSU.git \
               "$RUNNER_TEMP/kernelsu-checker"
@@ -453,10 +394,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/variant-package"
           cp "$ko" "$RUNNER_TEMP/variant-package/$VARIANT.ko"
           modinfo "$ko" > "$RUNNER_TEMP/variant-package/$VARIANT.modinfo"
-          branch_link_json=null
-          if [ "$VARIANT" = backslashxx ]; then
-            branch_link_json="${BACKSLASHXX_BRANCH_LINK:-null}"
-          fi
           jq -n \
             --arg variant "$VARIANT" \
             --arg ref "${{ matrix.ref }}" \
@@ -465,10 +402,7 @@ jobs:
             --arg kernel_release "$kernel_release" \
             --arg original_bytes "$original_bytes" \
             --arg stripped_bytes "$stripped_bytes" \
-            --arg backslashxx_fallback "${BACKSLASHXX_FALLBACK:-}" \
-            --arg backslashxx_patch "${BACKSLASHXX_PATCH:-}" \
-            --argjson backslashxx_branch_link "$branch_link_json" \
-            '{variant:$variant,ref:$ref,commit:$commit,module:$module,kernel_release:$kernel_release,original_bytes:($original_bytes|tonumber),stripped_bytes:($stripped_bytes|tonumber),backslashxx_fallback:$backslashxx_fallback,backslashxx_patch:$backslashxx_patch,backslashxx_branch_link:$backslashxx_branch_link}' \
+            '{variant:$variant,ref:$ref,commit:$commit,module:$module,kernel_release:$kernel_release,original_bytes:($original_bytes|tonumber),stripped_bytes:($stripped_bytes|tonumber)}' \
             > "$RUNNER_TEMP/variant-package/$VARIANT.json"
 
       - name: Upload selected LKM artifact
@@ -531,7 +465,7 @@ jobs:
             --arg modules_repo "$MODULES_REPO" --arg modules_ref "$MODULES_REF" --arg modules_commit "$MODULES_COMMIT" \
             --arg toolchain "$TOOLCHAIN_URL" --arg toolchain_sha256 "$TOOLCHAIN_SHA256" --arg kernel_release "$KERNEL_RELEASE" \
             --arg module_sig_protect "$MODULE_SIG_PROTECT" \
-            '{release_tag:$tag,prebuilt_release:$prebuilt_release,kernel:{repo:$kernel_repo,ref:$kernel_ref,commit:$kernel_commit},modules:{repo:$modules_repo,ref:$modules_ref,commit:$modules_commit},toolchain:$toolchain,toolchain_sha256:$toolchain_sha256,kernel_release:$kernel_release,module_sig_protect:$module_sig_protect,empty_lkm_versions:true,kallsyms_symbol_checks:true,debug_symbols_stripped:true,variants:map(.variant),ksu:(map({key:(if .variant == "kernelsu" then "official" elif .variant == "kernelsu_next" then "next" else .variant end),value:{ref:.ref,commit:.commit,module:.module,backslashxx_fallback:.backslashxx_fallback,backslashxx_patch:.backslashxx_patch,backslashxx_branch_link:.backslashxx_branch_link}})|from_entries)}' \
+            '{release_tag:$tag,prebuilt_release:$prebuilt_release,kernel:{repo:$kernel_repo,ref:$kernel_ref,commit:$kernel_commit},modules:{repo:$modules_repo,ref:$modules_ref,commit:$modules_commit},toolchain:$toolchain,toolchain_sha256:$toolchain_sha256,kernel_release:$kernel_release,module_sig_protect:$module_sig_protect,empty_lkm_versions:true,kallsyms_symbol_checks:true,debug_symbols_stripped:true,variants:map(.variant),ksu:(map({key:(if .variant == "kernelsu" then "official" elif .variant == "kernelsu_next" then "next" else .variant end),value:{ref:.ref,commit:.commit,module:.module}})|from_entries)}' \
             "${metadata[@]}" > "$package/manifest.json"
           (cd "$package" && sha256sum ./*.ko > SHA256SUMS)
           {
@@ -547,7 +481,7 @@ jobs:
             echo 'Modules:'
             for ko in "$package"/*.ko; do echo "- $(basename "$ko")"; done
             echo
-            for variant in kernelsu kernelsu_next bakasu kowx712 backslashxx; do
+            for variant in kernelsu kernelsu_next bakasu kowx712; do
               if [ ! -s "$RUNNER_TEMP/variants/$variant.json" ]; then
                 echo "- $variant: failed or unavailable"
               fi

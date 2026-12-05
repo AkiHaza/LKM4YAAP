@@ -340,7 +340,6 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
           MODULE_DIR: ${{ matrix.module_dir }}
-          MODULE_FILE: ${{ matrix.module_file }}
         run: |
           set -euxo pipefail
           export PATH="$CLANG_BIN:$PATH"
@@ -352,9 +351,34 @@ jobs:
           if [ "$VARIANT" = bakasu ]; then
             make_args+=(CONFIG_KSU_TRACEPOINT_HOOK=y CONFIG_KSU_MANUAL_HOOK=n
               CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_SUSFS=n)
+            bash .github/scripts/bakasu-diagnostics.sh start make "${make_args[@]}" V=1 modules
+          else
+            make "${make_args[@]}" modules
           fi
-          make "${make_args[@]}" modules
-          test -s "$KSU_DIR/$MODULE_DIR/$MODULE_FILE"
+
+      - name: Save early BakaSU diagnostics while the build runs
+        if: matrix.variant == 'bakasu'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: bakasu-diagnostics-early-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bakasu-diagnostics/early.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Follow BakaSU build and check its exit status
+        if: matrix.variant == 'bakasu'
+        run: bash .github/scripts/bakasu-diagnostics.sh finish
+
+      - name: Upload complete BakaSU diagnostics
+        if: ${{ always() && matrix.variant == 'bakasu' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: bakasu-diagnostics-full-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bakasu-diagnostics/build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Validate and package selected LKM
         env:
@@ -365,6 +389,7 @@ jobs:
           set -euxo pipefail
           export PATH="$CLANG_BIN:$PATH"
           ko="$KSU_DIR/$MODULE_DIR/$MODULE_FILE"
+          test -s "$ko"
           kernel_release="$(cat "$RUNNER_TEMP/yaap-out/include/config/kernel.release")"
           test -x "$CLANG_BIN/llvm-strip"
           test "$(readelf -h "$ko" | awk -F: '/Machine:/ {gsub(/^[[:space:]]+/, "", $2); print $2}')" = AArch64

@@ -13,6 +13,17 @@ on:
         required: false
         default: true
         type: boolean
+      variant:
+        description: Build one KernelSU variant or all variants
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - kernelsu
+          - kernelsu_next
+          - bakasu
+          - kowx712
 permissions:
   contents: write
 
@@ -38,11 +49,13 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.metadata.outputs.tag }}
+      variant_matrix: ${{ steps.metadata.outputs.variant_matrix }}
     steps:
       - name: Resolve release metadata
         id: metadata
         env:
           REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_VARIANT: ${{ inputs.variant }}
         run: |
           set -euxo pipefail
           if [ -z "$REQUESTED_TAG" ] || [ "$REQUESTED_TAG" = auto ]; then
@@ -54,6 +67,18 @@ jobs:
             *[!A-Za-z0-9._-]*) echo "Invalid release tag: $tag" >&2; exit 1;;
           esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          variant="${REQUESTED_VARIANT:-all}"
+          case "$variant" in
+            all|kernelsu|kernelsu_next|bakasu|kowx712) ;;
+            *) echo "Invalid variant: $variant" >&2; exit 1;;
+          esac
+          variants='[{"variant":"kernelsu","repo":"https://github.com/tiann/KernelSU.git","ref":"main","source_dir":"kernelsu","module_dir":"kernel","module_file":"kernelsu.ko"},{"variant":"kernelsu_next","repo":"https://github.com/KernelSU-Next/KernelSU-Next.git","ref":"dev","source_dir":"kernelsu-next","module_dir":"kernel","module_file":"kernelsu.ko"},{"variant":"kowx712","repo":"https://github.com/KOWX712/KernelSU.git","ref":"master","source_dir":"kowx712","module_dir":"kernel","module_file":"kernelsu.ko"}]'
+          if [ "$variant" = all ] || [ "$variant" = bakasu ]; then
+            variant_matrix="$(jq -cn --argjson variants "$variants" '{include:$variants}')"
+          else
+            variant_matrix="$(jq -cn --argjson variants "$variants" --arg variant "$variant" '{include:[$variants[] | select(.variant == $variant)]}')"
+          fi
+          echo "variant_matrix=$variant_matrix" >> "$GITHUB_OUTPUT"
 
   kernel:
     name: Restore YAAP kernel context from latest release
@@ -194,6 +219,7 @@ jobs:
   build-ksu:
     name: Build ${{ matrix.variant }} LKM
     needs: [metadata, kernel]
+    if: ${{ inputs.variant != 'bakasu' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -201,32 +227,7 @@ jobs:
       KMI_GENERATION: ${{ needs.kernel.outputs.kmi_generation }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: kernelsu
-            repo: https://github.com/tiann/KernelSU.git
-            ref: main
-            source_dir: kernelsu
-            module_dir: kernel
-            module_file: kernelsu.ko
-          - variant: kernelsu_next
-            repo: https://github.com/KernelSU-Next/KernelSU-Next.git
-            ref: dev
-            source_dir: kernelsu-next
-            module_dir: kernel
-            module_file: kernelsu.ko
-          - variant: bakasu
-            repo: https://github.com/Baka-SU/BakaSU.git
-            ref: main
-            source_dir: bakasu
-            module_dir: kernel
-            module_file: kernelsu.ko
-          - variant: kowx712
-            repo: https://github.com/KOWX712/KernelSU.git
-            ref: master
-            source_dir: kowx712
-            module_dir: kernel
-            module_file: kernelsu.ko
+      matrix: ${{ fromJSON(needs.metadata.outputs.variant_matrix) }}
     steps:
       - name: Checkout workflow and patches
         uses: actions/checkout@v4
@@ -413,9 +414,189 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-bakasu:
+    name: Build BakaSU LKM from its own source checkout
+    needs: [metadata, kernel]
+    if: ${{ inputs.variant == 'all' || inputs.variant == 'bakasu' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BRANCH: ${{ needs.kernel.outputs.build_branch }}
+      KMI_GENERATION: ${{ needs.kernel.outputs.kmi_generation }}
+    steps:
+      - name: Checkout workflow and patches
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libdw-dev libelf-dev libssl-dev pahole \
+            binutils cpio kmod lz4 rsync python3 git jq xz-utils
+
+      - name: Setup swap space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Download YAAP clang-r596125
+        env:
+          TOOLCHAIN_URL: ${{ needs.kernel.outputs.toolchain_url }}
+          TOOLCHAIN_SHA256: ${{ needs.kernel.outputs.toolchain_sha256 }}
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/toolchain"
+          curl --fail --location --retry 5 --retry-all-errors \
+            "$TOOLCHAIN_URL" -o "$RUNNER_TEMP/clang.tar.gz"
+          echo "$TOOLCHAIN_SHA256  $RUNNER_TEMP/clang.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchain"
+          clang_bin="$(find "$RUNNER_TEMP/toolchain" -path '*/bin/clang' \( -type f -o -type l \) -print -quit)"
+          test -n "$clang_bin" -a -x "$clang_bin"
+          echo "CLANG_BIN=$(dirname "$clang_bin")" >> "$GITHUB_ENV"
+
+      - name: Download prepared kernel context
+        uses: actions/download-artifact@v4
+        with:
+          name: yaap-kernel-context
+          path: ${{ runner.temp }}/kernel-artifact
+
+      - name: Restore kernel source and output
+        env:
+          KERNEL_DIR: ${{ runner.temp }}/sm8650
+          MODULES_DIR: ${{ runner.temp }}/sm8650-modules
+          KERNEL_COMMIT: ${{ needs.kernel.outputs.kernel_commit }}
+          MODULES_COMMIT: ${{ needs.kernel.outputs.modules_commit }}
+        run: |
+          set -euxo pipefail
+          clone_commit() {
+            local repo="$1" commit="$2" dir="$3"
+            git init "$dir"
+            git -C "$dir" remote add origin "$repo"
+            git -C "$dir" fetch --filter=blob:none --depth=1 origin "$commit"
+            git -C "$dir" checkout --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
+          }
+          clone_commit "$KERNEL_REPO" "$KERNEL_COMMIT" "$KERNEL_DIR"
+          clone_commit "$MODULES_REPO" "$MODULES_COMMIT" "$MODULES_DIR"
+          touchpanel_link="$KERNEL_DIR/drivers/base/touchpanel_notify"
+          test -L "$touchpanel_link"
+          test "$(readlink "$touchpanel_link")" = \
+            "../../../sm8650-modules/oplus/kernel/touchpanel/touchpanel_notify"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/kernel-artifact/yaap-kernel-context.tar.gz"
+          test -s "$RUNNER_TEMP/yaap-out/Module.symvers"
+          test -s "$RUNNER_TEMP/yaap-out/vmlinux"
+          test -L "$RUNNER_TEMP/yaap-out/source"
+          test "$(readlink "$RUNNER_TEMP/yaap-out/source")" = "../sm8650"
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+          echo "MODULES_DIR=$MODULES_DIR" >> "$GITHUB_ENV"
+          echo "KBUILD_MODPOST_WARN=1" >> "$GITHUB_ENV"
+
+      - name: Restore patched KernelSU modpost
+        run: |
+          set -euxo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          modpost="$KERNEL_DIR/scripts/mod/modpost.c"
+          grep -Fq 'if (fnmatch("*kernelsu", mod->name, 0))' "$modpost"
+          grep -Fq 's->module = exp->module;' "$modpost"
+          sed -i '/^[[:space:]]*if (fnmatch("\*kernelsu", mod->name, 0))$/d' "$modpost"
+          sed -i -E 's/^([[:space:]]*)check_exports\(mod\);/\1\/\/ check_exports(mod);/' "$modpost"
+          sed -i -E 's/^([[:space:]]*)s->module = exp->module;/\1\/\/ s->module = exp->module;/' "$modpost"
+          sed -i 's/^static void check_exports(/static void __attribute__((unused)) check_exports(/' "$modpost"
+          if grep -q '__version_ext_names") = $' "$modpost"; then
+            sed -i 's/__version_ext_names") =$/__version_ext_names") = ""/' "$modpost"
+          fi
+          rm -f "$RUNNER_TEMP/yaap-out/scripts/mod/modpost" \
+            "$RUNNER_TEMP/yaap-out/scripts/mod/modpost.o"
+          make -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
+            LLVM=1 LLVM_IAS=1 prepare0
+          test -x "$RUNNER_TEMP/yaap-out/scripts/mod/modpost"
+
+      - name: Clone BakaSU source
+        env:
+          KSU_REPO: https://github.com/Baka-SU/BakaSU.git
+          KSU_REF_SELECTED: ${{ env.BAKASU_REF }}
+          KSU_DIR: ${{ runner.temp }}/bakasu
+        run: |
+          set -euxo pipefail
+          expected_sha="$(git ls-remote --exit-code "$KSU_REPO" "refs/heads/$KSU_REF_SELECTED" | awk 'NR == 1 { print $1 }')"
+          test -n "$expected_sha"
+          git clone --filter=blob:none --no-tags --depth=1 --single-branch \
+            --branch "$KSU_REF_SELECTED" "$KSU_REPO" "$KSU_DIR"
+          test "$(git -C "$KSU_DIR" rev-parse HEAD)" = "$expected_sha"
+          git -C "$KSU_DIR" fetch --unshallow
+          echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
+          echo "KSU_COMMIT=$expected_sha" >> "$GITHUB_ENV"
+
+      - name: Build BakaSU LKM
+        env:
+          MODULE_DIR: kernel
+        run: |
+          set -euxo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          make -j"$(nproc)" -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
+            LLVM=1 LLVM_IAS=1 M="$KSU_DIR/$MODULE_DIR" \
+            src="$KSU_DIR/$MODULE_DIR" CONFIG_KSU=m \
+            CONFIG_KSU_TRACEPOINT_HOOK=y CONFIG_KSU_MANUAL_HOOK=n \
+            CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_SUSFS=n modules
+
+      - name: Validate and package BakaSU LKM
+        run: |
+          set -euxo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          ko="$KSU_DIR/kernel/kernelsu.ko"
+          test -s "$ko"
+          kernel_release="$(cat "$RUNNER_TEMP/yaap-out/include/config/kernel.release")"
+          test -x "$CLANG_BIN/llvm-strip"
+          test "$(readelf -h "$ko" | awk -F: '/Machine:/ {gsub(/^[[:space:]]+/, "", $2); print $2}')" = AArch64
+          vermagic="$(modinfo -F vermagic "$ko")"
+          case "$vermagic" in
+            "$kernel_release"*) ;;
+            *) echo "vermagic mismatch for $ko: $vermagic (kernel $kernel_release)" >&2; exit 1;;
+          esac
+          case " $vermagic " in
+            *" modversions "*) ;;
+            *) echo "missing modversions vermagic flag for $ko: $vermagic" >&2; exit 1;;
+          esac
+          checker_source="$KSU_DIR/kernel/tools/check_symbol.c"
+          if [ ! -s "$checker_source" ]; then
+            git clone --filter=blob:none --no-tags --depth=1 --single-branch \
+              --branch "$KSU_REF" https://github.com/tiann/KernelSU.git \
+              "$RUNNER_TEMP/kernelsu-checker"
+            checker_source="$RUNNER_TEMP/kernelsu-checker/kernel/tools/check_symbol.c"
+          fi
+          test -s "$checker_source"
+          cc "$checker_source" -o "$RUNNER_TEMP/check_symbol"
+          "$RUNNER_TEMP/check_symbol" "$ko" "$RUNNER_TEMP/yaap-out/vmlinux"
+          original_bytes="$(stat -c %s "$ko")"
+          "$CLANG_BIN/llvm-strip" --strip-debug "$ko"
+          stripped_bytes="$(stat -c %s "$ko")"
+          mkdir -p "$RUNNER_TEMP/variant-package"
+          cp "$ko" "$RUNNER_TEMP/variant-package/bakasu.ko"
+          modinfo "$ko" > "$RUNNER_TEMP/variant-package/bakasu.modinfo"
+          jq -n \
+            --arg variant bakasu \
+            --arg ref "$BAKASU_REF" \
+            --arg commit "$KSU_COMMIT" \
+            --arg module bakasu.ko \
+            --arg kernel_release "$kernel_release" \
+            --arg original_bytes "$original_bytes" \
+            --arg stripped_bytes "$stripped_bytes" \
+            '{variant:$variant,ref:$ref,commit:$commit,module:$module,kernel_release:$kernel_release,original_bytes:($original_bytes|tonumber),stripped_bytes:($stripped_bytes|tonumber)}' \
+            > "$RUNNER_TEMP/variant-package/bakasu.json"
+
+      - name: Upload BakaSU LKM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaap-lkm-${{ needs.metadata.outputs.tag }}-bakasu
+          path: ${{ runner.temp }}/variant-package
+          if-no-files-found: error
+          retention-days: 30
   package:
     name: Package successful LKM variants
-    needs: [metadata, kernel, build-ksu]
+    needs: [metadata, kernel, build-ksu, build-bakasu]
     if: ${{ always() && needs.kernel.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
@@ -435,6 +616,7 @@ jobs:
       - name: Package available variants
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+          SELECTED_VARIANT: ${{ inputs.variant }}
           PREBUILT_RELEASE: ${{ needs.kernel.outputs.prebuilt_release }}
           KERNEL_COMMIT: ${{ needs.kernel.outputs.kernel_commit }}
           KERNEL_REF: ${{ needs.kernel.outputs.kernel_ref }}
@@ -483,7 +665,11 @@ jobs:
             echo
             for variant in kernelsu kernelsu_next bakasu kowx712; do
               if [ ! -s "$RUNNER_TEMP/variants/$variant.json" ]; then
-                echo "- $variant: failed or unavailable"
+                if [ "$SELECTED_VARIANT" = all ] || [ "$SELECTED_VARIANT" = "$variant" ]; then
+                  echo "- $variant: failed or unavailable"
+                else
+                  echo "- $variant: not selected"
+                fi
               fi
             done
           } > "$package/README.txt"

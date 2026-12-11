@@ -514,6 +514,23 @@ jobs:
             LLVM=1 LLVM_IAS=1 prepare0
           test -x "$RUNNER_TEMP/yaap-out/scripts/mod/modpost"
 
+      - name: Install kernel UAPI headers for BakaSU
+        timeout-minutes: 15
+        run: |
+          set -euxo pipefail
+          export PATH="$CLANG_BIN:$PATH"
+          uapi_header="$RUNNER_TEMP/yaap-out/usr/include/linux/unistd.h"
+          if [ ! -s "$uapi_header" ]; then
+            echo 'Generating UAPI headers required by BakaSU preinit'
+            make -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
+              LLVM=1 LLVM_IAS=1 \
+              INSTALL_HDR_PATH="$RUNNER_TEMP/yaap-out/usr" headers_install
+          else
+            echo "UAPI headers already exist: $uapi_header"
+          fi
+          test -s "$uapi_header"
+          sha256sum "$uapi_header"
+
       - name: Clone BakaSU source
         env:
           KSU_REPO: https://github.com/Baka-SU/BakaSU.git

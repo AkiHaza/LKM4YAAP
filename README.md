@@ -7,7 +7,9 @@ This repository builds four loadable KernelSU modules against the YAAP OnePlus S
 - `bakasu.ko`: [BakaSU](https://github.com/Baka-SU/BakaSU)
 - `kowx712.ko`: `KOWX712/KernelSU`
 
-The workflow is `.github/workflows/build-lkm.yml`. Start it with **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose either one variant or all variants. It downloads and verifies the latest published YAAP kernel build release from [AkiHaza/android_kernel_oneplus_sm8650](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases), then checks out the exact kernel and modules commits recorded in that release manifest. The released kernel build context is restored once and reused. KernelSU, KernelSU-Next and KOWX712 run as independent matrix jobs with `fail-fast` disabled. BakaSU has its own job and separately clones its source before building. A failed variant does not cancel the others. The GitHub Release is titled **Frieren Kernel Release** and contains every debug-stripped `.ko` that completed successfully; its notes and manifest show the YAAP build release and the exact kernel and KSU commits. The Actions artifact retains `manifest.json`, `SHA256SUMS`, the effective YAAP config and the source kernel manifest for diagnostics.
+Start **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose one variant or `all`. A single job downloads and shares the prebuilt kernel context from the [latest YAAP kernel release](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases). Each selected variant checks out the kernel and modules commits recorded in that release manifest and builds its own LKM. A failure in one variant does not cancel the others.
+
+The combined Actions artifact contains the successful `.ko` files with debug symbols stripped, their `SHA256SUMS`, the build manifest, the YAAP configuration and the upstream kernel manifest. When publishing is enabled, **Frieren Kernel Release** includes the available `.ko` files. If every selected variant fails, the package records an empty variant list and the release can contain only the build notes.
 
 ## Loading the module
 
@@ -19,7 +21,7 @@ These are kernel modules, not Manager APKs. The Manager must match the fork's pr
 
 The module must be loaded by a kernel built from the same YAAP source revision, effective `.config`, generated headers, `Module.symvers`, compiler family and module-signature policy. A module built here is not a generic GKI module.
 
-The workflow uses the `CONFIG_MODULE_SIG_PROTECT=y` setting recorded by the selected YAAP build release. YAAP permits unsigned modules under this setting unless they violate its protected-symbol rules; it is not equivalent to `CONFIG_MODULE_SIG_FORCE=y`. The LKM workflow cannot override the released kernel configuration. The release context is checked to reject `CONFIG_MODULE_SIG_ALL=y` and `CONFIG_MODULE_SIG_FORCE=y`, because the standalone modules are intentionally unsigned.
+The shared job checks that `Module.symvers` and `vmlinux` are nonempty and that `modpost` and `fixdep` are executable. It requires `CONFIG_MODULES=y`, `CONFIG_MODVERSIONS=y` and `CONFIG_MODULE_SIG_PROTECT=y` in the published `yaap-config.txt`. The running kernel's signing policy and protected symbols determine whether it will load the unsigned modules.
 
 The workflow keeps YAAP's `CONFIG_MODVERSIONS=y`. The KernelSU LKMs need an
 empty `__versions` section: YAAP's module loader rejects a module with no
@@ -27,6 +29,8 @@ empty `__versions` section: YAAP's module loader rejects a module with no
 loaders relocate unresolved imports from kallsyms rather than providing CRCs.
 
 BakaSU is built with its tracepoint hook and with manual hook/SUSFS disabled. The YAAP source is not modified with the simonpunk SUSFS patch, so enabling BakaSU manual hook or SUSFS would not be a valid default for this tree.
+
+If `usr/include/linux/unistd.h` is missing or empty in the shared output, the BakaSU job runs `headers_install` with a 15-minute timeout and checks that the header was generated before compiling.
 
 The modules repository is checked out at the exact `seventeen` commit recorded in the YAAP build release manifest. Its Android build metadata is not merged into the kernel build; the LKM is compiled against the matching released headers, `Module.symvers` and exported symbols.
 
@@ -43,21 +47,15 @@ required for YAAP's non-standard exported symbols. The workflow adjusts `modpost
 for KernelSU's kallsyms-based loader. The official, Next, BakaSU, and KOWX712
 loaders resolve undefined kernel symbols from `/proc/kallsyms`
 before calling `init_module`; their modules therefore require an empty
-`__versions` section rather than CRC entries for imports. The workflow uses
-upstream KernelSU's symbol checker to require every undefined import to exist
-in the built YAAP `vmlinux` before publishing, and still verifies ELF architecture
-and `vermagic`. A successful build does not prove that the running phone has
-the same symbols or that its loader can read their addresses; device testing
-remains required.
-
-The workflow also rejects configurations without `MODULES`, `KALLSYMS`, or
-`KALLSYMS_ALL`, and rejects `CONFIG_TRIM_UNUSED_KSYMS`, because those settings
-cannot produce a generally loadable KernelSU LKM.
+`__versions` section rather than CRC entries for imports. The target kernel
+must provide the symbols the selected fork needs at load time. The Actions
+artifact includes `modinfo` output for each packaged module, and its manifest
+records `kallsyms_symbol_checks: false`.
 
 KOWX712 additionally requires `KPROBES`, `EXT4_FS`, and
 `HAVE_SYSCALL_TRACEPOINTS` in the effective YAAP configuration.
 
-Each KSU source clone resolves `refs/heads/<branch>` with `git ls-remote` and verifies its checked-out commit. The YAAP kernel and modules source clones use the exact commits recorded in the verified build release manifest.
+Each variant records its checked-out KSU commit in the build manifest.
 
 The release supplies the generated headers, `Module.symvers`, `vmlinux` and host build tools; the workflow restores them beside those matching source trees and applies the external-module linker compatibility fix. BakaSU is built with its multi-manager tracepoint configuration.
 

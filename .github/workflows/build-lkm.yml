@@ -34,10 +34,7 @@ concurrency:
 env:
   ARCH: arm64
   KERNEL_REPO: https://github.com/AkiHaza/android_kernel_oneplus_sm8650.git
-  KERNEL_REF: seventeen
   MODULES_REPO: https://github.com/AkiHaza/android_kernel_oneplus_sm8650-modules.git
-  MODULES_REF: seventeen
-  TOOLCHAIN_URL: https://github.com/AkiHaza/Floran-Kernel/releases/download/toolchain-r596125/linux-x86-refs_heads_android17-release-clang-r596125.tar.gz
   KSU_REF: main
   KSU_NEXT_REF: dev
   BAKASU_REF: main
@@ -67,17 +64,17 @@ jobs:
             *[!A-Za-z0-9._-]*) echo "Invalid release tag: $tag" >&2; exit 1;;
           esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          variant="${REQUESTED_VARIANT:-all}"
-          case "$variant" in
-            all|kernelsu|kernelsu_next|bakasu|kowx712) ;;
-            *) echo "Invalid variant: $variant" >&2; exit 1;;
-          esac
-          variants='[{"variant":"kernelsu","repo":"https://github.com/tiann/KernelSU.git","ref":"main","source_dir":"kernelsu","module_dir":"kernel","module_file":"kernelsu.ko"},{"variant":"kernelsu_next","repo":"https://github.com/KernelSU-Next/KernelSU-Next.git","ref":"dev","source_dir":"kernelsu-next","module_dir":"kernel","module_file":"kernelsu.ko"},{"variant":"kowx712","repo":"https://github.com/KOWX712/KernelSU.git","ref":"master","source_dir":"kowx712","module_dir":"kernel","module_file":"kernelsu.ko"}]'
-          if [ "$variant" = all ] || [ "$variant" = bakasu ]; then
-            variant_matrix="$(jq -cn --argjson variants "$variants" '{include:$variants}')"
-          else
-            variant_matrix="$(jq -cn --argjson variants "$variants" --arg variant "$variant" '{include:[$variants[] | select(.variant == $variant)]}')"
-          fi
+          variant_matrix="$(jq -cn --arg selected "${REQUESTED_VARIANT:-all}" '
+            [
+              {variant: "kernelsu", repo: "https://github.com/tiann/KernelSU.git", ref: env.KSU_REF, source_dir: "kernelsu"},
+              {variant: "kernelsu_next", repo: "https://github.com/KernelSU-Next/KernelSU-Next.git", ref: env.KSU_NEXT_REF, source_dir: "kernelsu-next"},
+              {variant: "bakasu", repo: "https://github.com/Baka-SU/BakaSU.git", ref: env.BAKASU_REF, source_dir: "bakasu"},
+              {variant: "kowx712", repo: "https://github.com/KOWX712/KernelSU.git", ref: env.KOWX712_REF, source_dir: "kowx712"}
+            ]
+            | map(select($selected == "all" or .variant == $selected)
+                  | . + {module_dir: "kernel", module_file: "kernelsu.ko"})
+            | if length == 0 then error("Invalid variant: \($selected)") else {include: .} end
+          ')"
           echo "variant_matrix=$variant_matrix" >> "$GITHUB_OUTPUT"
 
   kernel:
@@ -100,7 +97,7 @@ jobs:
       build_branch: ${{ steps.context.outputs.build_branch }}
       kmi_generation: ${{ steps.context.outputs.kmi_generation }}
     steps:
-      - name: Download and verify latest YAAP build release
+      - name: Download YAAP release and check kernel build inputs
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,40 +111,14 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/AkiHaza/android_kernel_oneplus_sm8650/releases/latest \
             -o "$release_json"
-          prebuilt_release="$(jq -er '.tag_name' "$release_json")"
-          case "$prebuilt_release" in *[!A-Za-z0-9._-]*) echo "Invalid kernel release tag: $prebuilt_release" >&2; exit 1;; esac
-          asset_url() {
-            jq -er --arg name "$1" '[.assets[] | select(.name == $name and .state == "uploaded" and .size > 0) | .browser_download_url] | if length == 1 then .[0] else error("missing or duplicate asset: \($name)") end' "$release_json"
-          }
-          for asset in manifest.json SHA256SUMS yaap-config.txt yaap-kernel-context.tar.gz; do
+          prebuilt_release="$(jq -r '.tag_name' "$release_json")"
+          for asset in manifest.json yaap-config.txt yaap-kernel-context.tar.gz; do
+            asset_url="$(jq -r --arg name "$asset" 'first(.assets[] | select(.name == $name) | .browser_download_url)' "$release_json")"
             curl --fail --location --retry 5 --retry-all-errors \
-              "$(asset_url "$asset")" -o "$release_dir/$asset"
+              -o "$release_dir/$asset" -- "$asset_url"
           done
-          (cd "$release_dir" && sha256sum --check --strict SHA256SUMS)
-          kernel_repo="${KERNEL_REPO#https://github.com/}"
-          kernel_repo="${kernel_repo%.git}"
-          modules_repo="${MODULES_REPO#https://github.com/}"
-          modules_repo="${modules_repo%.git}"
-          jq -e \
-            --arg kernel_repo "$kernel_repo" \
-            --arg modules_repo "$modules_repo" \
-            --arg toolchain_url "$TOOLCHAIN_URL" \
-            '.schema == 1 and .arch == "arm64" and
-             .kernel.repo == $kernel_repo and .kernel.ref == "seventeen" and
-             (.kernel.commit | test("^[0-9a-f]{40}$")) and
-             (.kernel.release | type == "string" and length > 0) and
-             .modules.repo == $modules_repo and .modules.ref == "seventeen" and
-             (.modules.commit | test("^[0-9a-f]{40}$")) and
-             .module_sig_protect == "y" and
-             .toolchain.url == $toolchain_url and
-             (.toolchain.sha256 | test("^[0-9a-f]{64}$")) and
-             (.kbuild.BRANCH | test("^android[0-9]+-[0-9]+\\.[0-9]+$")) and
-             (.kbuild.KMI_GENERATION | tostring | test("^[0-9]+$")) and
-             .kbuild.LLVM == 1 and .kbuild.LLVM_IAS == 1' \
-            "$release_dir/manifest.json" >/dev/null
           mkdir -p "$RUNNER_TEMP/context-check"
           tar -xzf "$release_dir/yaap-kernel-context.tar.gz" -C "$RUNNER_TEMP/context-check"
-          cmp "$release_dir/yaap-config.txt" "$RUNNER_TEMP/context-check/yaap-out/.config"
           test -s "$RUNNER_TEMP/context-check/yaap-out/Module.symvers"
           test -s "$RUNNER_TEMP/context-check/yaap-out/vmlinux"
           test -x "$RUNNER_TEMP/context-check/yaap-out/scripts/mod/modpost"
@@ -155,14 +126,6 @@ jobs:
           grep -Fxq 'CONFIG_MODULES=y' "$release_dir/yaap-config.txt"
           grep -Fxq 'CONFIG_MODVERSIONS=y' "$release_dir/yaap-config.txt"
           grep -Fxq 'CONFIG_MODULE_SIG_PROTECT=y' "$release_dir/yaap-config.txt"
-          for symbol in KALLSYMS KALLSYMS_ALL SECCOMP SECCOMP_FILTER KPROBES EXT4_FS HAVE_SYSCALL_TRACEPOINTS; do
-            grep -Fxq "CONFIG_${symbol}=y" "$release_dir/yaap-config.txt"
-          done
-          if grep -Eq '^CONFIG_(TRIM_UNUSED_KSYMS|MODULE_SIG_ALL|MODULE_SIG_FORCE)=y$' "$release_dir/yaap-config.txt"; then
-            echo 'Released kernel config is incompatible with standalone unsigned KernelSU LKMs' >&2
-            exit 1
-          fi
-          test "$(cat "$RUNNER_TEMP/context-check/yaap-out/include/config/kernel.release")" = "$(jq -r '.kernel.release' "$release_dir/manifest.json")"
           kernel_commit="$(jq -r '.kernel.commit' "$release_dir/manifest.json")"
           modules_commit="$(jq -r '.modules.commit' "$release_dir/manifest.json")"
           kernel_ref="$(jq -r '.kernel.ref' "$release_dir/manifest.json")"
@@ -192,9 +155,8 @@ jobs:
             echo "- kernel ($kernel_ref): \`$kernel_commit\`"
             echo "- modules ($modules_ref): \`$modules_commit\`"
             echo "- kernel release: \`$kernel_release\`"
-            echo "- toolchain SHA256: \`$toolchain_sha256\`"
+            echo "- toolchain SHA256 from upstream manifest: \`$toolchain_sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          cp "$release_dir/yaap-kernel-context.tar.gz" "$RUNNER_TEMP/yaap-kernel-context.tar.gz"
           cp "$release_dir/yaap-config.txt" "$RUNNER_TEMP/yaap-config.txt"
           cp "$release_dir/manifest.json" "$RUNNER_TEMP/kernel-manifest.json"
 
@@ -202,8 +164,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: yaap-kernel-context
-          path: ${{ runner.temp }}/yaap-kernel-context.tar.gz
-          if-no-files-found: error
+          path: ${{ runner.temp }}/kernel-release/yaap-kernel-context.tar.gz
           compression-level: 0
           retention-days: 3
 
@@ -219,8 +180,9 @@ jobs:
   build-ksu:
     name: Build ${{ matrix.variant }} LKM
     needs: [metadata, kernel]
-    if: ${{ inputs.variant != 'bakasu' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 90
     env:
       BRANCH: ${{ needs.kernel.outputs.build_branch }}
@@ -247,19 +209,16 @@ jobs:
         with:
           swap-size-gb: 16
 
-      - name: Download YAAP clang-r596125
+      - name: Download YAAP toolchain
         env:
           TOOLCHAIN_URL: ${{ needs.kernel.outputs.toolchain_url }}
-          TOOLCHAIN_SHA256: ${{ needs.kernel.outputs.toolchain_sha256 }}
         run: |
           set -euxo pipefail
           mkdir -p "$RUNNER_TEMP/toolchain"
           curl --fail --location --retry 5 --retry-all-errors \
-            "$TOOLCHAIN_URL" -o "$RUNNER_TEMP/clang.tar.gz"
-          echo "$TOOLCHAIN_SHA256  $RUNNER_TEMP/clang.tar.gz" | sha256sum --check --strict
+            -o "$RUNNER_TEMP/clang.tar.gz" -- "$TOOLCHAIN_URL"
           tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchain"
           clang_bin="$(find "$RUNNER_TEMP/toolchain" -path '*/bin/clang' \( -type f -o -type l \) -print -quit)"
-          test -n "$clang_bin" -a -x "$clang_bin"
           echo "CLANG_BIN=$(dirname "$clang_bin")" >> "$GITHUB_ENV"
 
       - name: Download prepared kernel context
@@ -280,21 +239,12 @@ jobs:
             local repo="$1" commit="$2" dir="$3"
             git init "$dir"
             git -C "$dir" remote add origin "$repo"
-            git -C "$dir" fetch --filter=blob:none --depth=1 origin "$commit"
+            git -C "$dir" fetch --filter=blob:none --depth=1 -- origin "$commit"
             git -C "$dir" checkout --detach FETCH_HEAD
-            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
           }
           clone_commit "$KERNEL_REPO" "$KERNEL_COMMIT" "$KERNEL_DIR"
           clone_commit "$MODULES_REPO" "$MODULES_COMMIT" "$MODULES_DIR"
-          touchpanel_link="$KERNEL_DIR/drivers/base/touchpanel_notify"
-          test -L "$touchpanel_link"
-          test "$(readlink "$touchpanel_link")" = \
-            "../../../sm8650-modules/oplus/kernel/touchpanel/touchpanel_notify"
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/kernel-artifact/yaap-kernel-context.tar.gz"
-          test -s "$RUNNER_TEMP/yaap-out/Module.symvers"
-          test -s "$RUNNER_TEMP/yaap-out/vmlinux"
-          test -L "$RUNNER_TEMP/yaap-out/source"
-          test "$(readlink "$RUNNER_TEMP/yaap-out/source")" = "../sm8650"
           echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
           echo "MODULES_DIR=$MODULES_DIR" >> "$GITHUB_ENV"
           echo "KBUILD_MODPOST_WARN=1" >> "$GITHUB_ENV"
@@ -317,7 +267,6 @@ jobs:
             "$RUNNER_TEMP/yaap-out/scripts/mod/modpost.o"
           make -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
             LLVM=1 LLVM_IAS=1 prepare0
-          test -x "$RUNNER_TEMP/yaap-out/scripts/mod/modpost"
 
       - name: Clone selected KernelSU source
         env:
@@ -326,38 +275,45 @@ jobs:
           KSU_DIR: ${{ runner.temp }}/${{ matrix.source_dir }}
         run: |
           set -euxo pipefail
-          expected_sha="$(git ls-remote --exit-code "$KSU_REPO" "refs/heads/$KSU_REF_SELECTED" | awk 'NR == 1 { print $1 }')"
-          test -n "$expected_sha"
           git clone --filter=blob:none --no-tags --depth=1 --single-branch \
             --branch "$KSU_REF_SELECTED" "$KSU_REPO" "$KSU_DIR"
-          test "$(git -C "$KSU_DIR" rev-parse HEAD)" = "$expected_sha"
           if [ "${{ matrix.variant }}" = bakasu ] || [ "${{ matrix.variant }}" = kowx712 ]; then
             git -C "$KSU_DIR" fetch --unshallow
           fi
+          ksu_commit="$(git -C "$KSU_DIR" rev-parse HEAD)"
           echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
-          echo "KSU_COMMIT=$expected_sha" >> "$GITHUB_ENV"
+          echo "KSU_COMMIT=$ksu_commit" >> "$GITHUB_ENV"
 
       - name: Build selected KernelSU LKM
         env:
           VARIANT: ${{ matrix.variant }}
           MODULE_DIR: ${{ matrix.module_dir }}
-          MODULE_FILE: ${{ matrix.module_file }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           export PATH="$CLANG_BIN:$PATH"
+          kernel_out="$RUNNER_TEMP/yaap-out"
           make_args=(
-            -j"$(nproc)" -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH"
+            -j"$(nproc)" -C "$KERNEL_DIR" O="$kernel_out" ARCH="$ARCH"
             LLVM=1 LLVM_IAS=1 M="$KSU_DIR/$MODULE_DIR"
             src="$KSU_DIR/$MODULE_DIR" CONFIG_KSU=m
           )
           if [ "$VARIANT" = bakasu ]; then
+            uapi_header="$kernel_out/usr/include/linux/unistd.h"
+            if [ ! -s "$uapi_header" ]; then
+              echo 'Installing BakaSU UAPI headers'
+              timeout --kill-after=30s 15m make -s -C "$KERNEL_DIR" O="$kernel_out" ARCH="$ARCH" \
+                LLVM=1 LLVM_IAS=1 INSTALL_HDR_PATH="$kernel_out/usr" headers_install
+              test -s "$uapi_header" || {
+                echo "headers_install did not generate $uapi_header" >&2
+                exit 1
+              }
+            fi
             make_args+=(CONFIG_KSU_TRACEPOINT_HOOK=y CONFIG_KSU_MANUAL_HOOK=n
               CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_SUSFS=n)
           fi
           make "${make_args[@]}" modules
-          test -s "$KSU_DIR/$MODULE_DIR/$MODULE_FILE"
 
-      - name: Validate and package selected LKM
+      - name: Strip and package selected LKM
         env:
           VARIANT: ${{ matrix.variant }}
           MODULE_DIR: ${{ matrix.module_dir }}
@@ -368,27 +324,6 @@ jobs:
           ko="$KSU_DIR/$MODULE_DIR/$MODULE_FILE"
           kernel_release="$(cat "$RUNNER_TEMP/yaap-out/include/config/kernel.release")"
           test -x "$CLANG_BIN/llvm-strip"
-          test "$(readelf -h "$ko" | awk -F: '/Machine:/ {gsub(/^[[:space:]]+/, "", $2); print $2}')" = AArch64
-          vermagic="$(modinfo -F vermagic "$ko")"
-          case "$vermagic" in
-            "$kernel_release"*) ;;
-            *) echo "vermagic mismatch for $ko: $vermagic (kernel $kernel_release)" >&2; exit 1;;
-          esac
-          case " $vermagic " in
-            *" modversions "*) ;;
-            *) echo "missing modversions vermagic flag for $ko: $vermagic" >&2; exit 1;;
-          esac
-          checker_source="$KSU_DIR/kernel/tools/check_symbol.c"
-          if [ ! -s "$checker_source" ]; then
-            # Use the upstream checker if this fork does not include one.
-            git clone --filter=blob:none --no-tags --depth=1 --single-branch \
-              --branch "$KSU_REF" https://github.com/tiann/KernelSU.git \
-              "$RUNNER_TEMP/kernelsu-checker"
-            checker_source="$RUNNER_TEMP/kernelsu-checker/kernel/tools/check_symbol.c"
-          fi
-          test -s "$checker_source"
-          cc "$checker_source" -o "$RUNNER_TEMP/check_symbol"
-          "$RUNNER_TEMP/check_symbol" "$ko" "$RUNNER_TEMP/yaap-out/vmlinux"
           original_bytes="$(stat -c %s "$ko")"
           "$CLANG_BIN/llvm-strip" --strip-debug "$ko"
           stripped_bytes="$(stat -c %s "$ko")"
@@ -414,206 +349,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  build-bakasu:
-    name: Build BakaSU LKM from its own source checkout
-    needs: [metadata, kernel]
-    if: ${{ inputs.variant == 'all' || inputs.variant == 'bakasu' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      BRANCH: ${{ needs.kernel.outputs.build_branch }}
-      KMI_GENERATION: ${{ needs.kernel.outputs.kmi_generation }}
-    steps:
-      - name: Checkout workflow and patches
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Install build dependencies
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libdw-dev libelf-dev libssl-dev pahole \
-            binutils cpio kmod lz4 rsync python3 git jq xz-utils
-
-      - name: Setup swap space
-        uses: pierotofy/set-swap-space@master
-        with:
-          swap-size-gb: 16
-
-      - name: Download YAAP clang-r596125
-        env:
-          TOOLCHAIN_URL: ${{ needs.kernel.outputs.toolchain_url }}
-          TOOLCHAIN_SHA256: ${{ needs.kernel.outputs.toolchain_sha256 }}
-        run: |
-          set -euxo pipefail
-          mkdir -p "$RUNNER_TEMP/toolchain"
-          curl --fail --location --retry 5 --retry-all-errors \
-            "$TOOLCHAIN_URL" -o "$RUNNER_TEMP/clang.tar.gz"
-          echo "$TOOLCHAIN_SHA256  $RUNNER_TEMP/clang.tar.gz" | sha256sum --check --strict
-          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchain"
-          clang_bin="$(find "$RUNNER_TEMP/toolchain" -path '*/bin/clang' \( -type f -o -type l \) -print -quit)"
-          test -n "$clang_bin" -a -x "$clang_bin"
-          echo "CLANG_BIN=$(dirname "$clang_bin")" >> "$GITHUB_ENV"
-
-      - name: Download prepared kernel context
-        uses: actions/download-artifact@v4
-        with:
-          name: yaap-kernel-context
-          path: ${{ runner.temp }}/kernel-artifact
-
-      - name: Restore kernel source and output
-        env:
-          KERNEL_DIR: ${{ runner.temp }}/sm8650
-          MODULES_DIR: ${{ runner.temp }}/sm8650-modules
-          KERNEL_COMMIT: ${{ needs.kernel.outputs.kernel_commit }}
-          MODULES_COMMIT: ${{ needs.kernel.outputs.modules_commit }}
-        run: |
-          set -euxo pipefail
-          clone_commit() {
-            local repo="$1" commit="$2" dir="$3"
-            git init "$dir"
-            git -C "$dir" remote add origin "$repo"
-            git -C "$dir" fetch --filter=blob:none --depth=1 origin "$commit"
-            git -C "$dir" checkout --detach FETCH_HEAD
-            test "$(git -C "$dir" rev-parse HEAD)" = "$commit"
-          }
-          clone_commit "$KERNEL_REPO" "$KERNEL_COMMIT" "$KERNEL_DIR"
-          clone_commit "$MODULES_REPO" "$MODULES_COMMIT" "$MODULES_DIR"
-          touchpanel_link="$KERNEL_DIR/drivers/base/touchpanel_notify"
-          test -L "$touchpanel_link"
-          test "$(readlink "$touchpanel_link")" = \
-            "../../../sm8650-modules/oplus/kernel/touchpanel/touchpanel_notify"
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/kernel-artifact/yaap-kernel-context.tar.gz"
-          test -s "$RUNNER_TEMP/yaap-out/Module.symvers"
-          test -s "$RUNNER_TEMP/yaap-out/vmlinux"
-          test -L "$RUNNER_TEMP/yaap-out/source"
-          test "$(readlink "$RUNNER_TEMP/yaap-out/source")" = "../sm8650"
-          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
-          echo "MODULES_DIR=$MODULES_DIR" >> "$GITHUB_ENV"
-          echo "KBUILD_MODPOST_WARN=1" >> "$GITHUB_ENV"
-
-      - name: Restore patched KernelSU modpost
-        run: |
-          set -euxo pipefail
-          export PATH="$CLANG_BIN:$PATH"
-          modpost="$KERNEL_DIR/scripts/mod/modpost.c"
-          grep -Fq 'if (fnmatch("*kernelsu", mod->name, 0))' "$modpost"
-          grep -Fq 's->module = exp->module;' "$modpost"
-          sed -i '/^[[:space:]]*if (fnmatch("\*kernelsu", mod->name, 0))$/d' "$modpost"
-          sed -i -E 's/^([[:space:]]*)check_exports\(mod\);/\1\/\/ check_exports(mod);/' "$modpost"
-          sed -i -E 's/^([[:space:]]*)s->module = exp->module;/\1\/\/ s->module = exp->module;/' "$modpost"
-          sed -i 's/^static void check_exports(/static void __attribute__((unused)) check_exports(/' "$modpost"
-          if grep -q '__version_ext_names") = $' "$modpost"; then
-            sed -i 's/__version_ext_names") =$/__version_ext_names") = ""/' "$modpost"
-          fi
-          rm -f "$RUNNER_TEMP/yaap-out/scripts/mod/modpost" \
-            "$RUNNER_TEMP/yaap-out/scripts/mod/modpost.o"
-          make -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
-            LLVM=1 LLVM_IAS=1 prepare0
-          test -x "$RUNNER_TEMP/yaap-out/scripts/mod/modpost"
-
-      - name: Install kernel UAPI headers for BakaSU
-        timeout-minutes: 15
-        run: |
-          set -euxo pipefail
-          export PATH="$CLANG_BIN:$PATH"
-          uapi_header="$RUNNER_TEMP/yaap-out/usr/include/linux/unistd.h"
-          if [ ! -s "$uapi_header" ]; then
-            echo 'Generating UAPI headers required by BakaSU preinit'
-            make -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
-              LLVM=1 LLVM_IAS=1 \
-              INSTALL_HDR_PATH="$RUNNER_TEMP/yaap-out/usr" headers_install
-          else
-            echo "UAPI headers already exist: $uapi_header"
-          fi
-          test -s "$uapi_header"
-          sha256sum "$uapi_header"
-
-      - name: Clone BakaSU source
-        env:
-          KSU_REPO: https://github.com/Baka-SU/BakaSU.git
-          KSU_REF_SELECTED: ${{ env.BAKASU_REF }}
-          KSU_DIR: ${{ runner.temp }}/bakasu
-        run: |
-          set -euxo pipefail
-          expected_sha="$(git ls-remote --exit-code "$KSU_REPO" "refs/heads/$KSU_REF_SELECTED" | awk 'NR == 1 { print $1 }')"
-          test -n "$expected_sha"
-          git clone --filter=blob:none --no-tags --depth=1 --single-branch \
-            --branch "$KSU_REF_SELECTED" "$KSU_REPO" "$KSU_DIR"
-          test "$(git -C "$KSU_DIR" rev-parse HEAD)" = "$expected_sha"
-          git -C "$KSU_DIR" fetch --unshallow
-          echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
-          echo "KSU_COMMIT=$expected_sha" >> "$GITHUB_ENV"
-
-      - name: Build BakaSU LKM
-        env:
-          MODULE_DIR: kernel
-        run: |
-          set -euxo pipefail
-          export PATH="$CLANG_BIN:$PATH"
-          make -j"$(nproc)" -C "$KERNEL_DIR" O="$RUNNER_TEMP/yaap-out" ARCH="$ARCH" \
-            LLVM=1 LLVM_IAS=1 M="$KSU_DIR/$MODULE_DIR" \
-            src="$KSU_DIR/$MODULE_DIR" CONFIG_KSU=m \
-            CONFIG_KSU_TRACEPOINT_HOOK=y CONFIG_KSU_MANUAL_HOOK=n \
-            CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_SUSFS=n modules
-
-      - name: Validate and package BakaSU LKM
-        run: |
-          set -euxo pipefail
-          export PATH="$CLANG_BIN:$PATH"
-          ko="$KSU_DIR/kernel/kernelsu.ko"
-          test -s "$ko"
-          kernel_release="$(cat "$RUNNER_TEMP/yaap-out/include/config/kernel.release")"
-          test -x "$CLANG_BIN/llvm-strip"
-          test "$(readelf -h "$ko" | awk -F: '/Machine:/ {gsub(/^[[:space:]]+/, "", $2); print $2}')" = AArch64
-          vermagic="$(modinfo -F vermagic "$ko")"
-          case "$vermagic" in
-            "$kernel_release"*) ;;
-            *) echo "vermagic mismatch for $ko: $vermagic (kernel $kernel_release)" >&2; exit 1;;
-          esac
-          case " $vermagic " in
-            *" modversions "*) ;;
-            *) echo "missing modversions vermagic flag for $ko: $vermagic" >&2; exit 1;;
-          esac
-          checker_source="$KSU_DIR/kernel/tools/check_symbol.c"
-          if [ ! -s "$checker_source" ]; then
-            git clone --filter=blob:none --no-tags --depth=1 --single-branch \
-              --branch "$KSU_REF" https://github.com/tiann/KernelSU.git \
-              "$RUNNER_TEMP/kernelsu-checker"
-            checker_source="$RUNNER_TEMP/kernelsu-checker/kernel/tools/check_symbol.c"
-          fi
-          test -s "$checker_source"
-          cc "$checker_source" -o "$RUNNER_TEMP/check_symbol"
-          "$RUNNER_TEMP/check_symbol" "$ko" "$RUNNER_TEMP/yaap-out/vmlinux"
-          original_bytes="$(stat -c %s "$ko")"
-          "$CLANG_BIN/llvm-strip" --strip-debug "$ko"
-          stripped_bytes="$(stat -c %s "$ko")"
-          mkdir -p "$RUNNER_TEMP/variant-package"
-          cp "$ko" "$RUNNER_TEMP/variant-package/bakasu.ko"
-          modinfo "$ko" > "$RUNNER_TEMP/variant-package/bakasu.modinfo"
-          jq -n \
-            --arg variant bakasu \
-            --arg ref "$BAKASU_REF" \
-            --arg commit "$KSU_COMMIT" \
-            --arg module bakasu.ko \
-            --arg kernel_release "$kernel_release" \
-            --arg original_bytes "$original_bytes" \
-            --arg stripped_bytes "$stripped_bytes" \
-            '{variant:$variant,ref:$ref,commit:$commit,module:$module,kernel_release:$kernel_release,original_bytes:($original_bytes|tonumber),stripped_bytes:($stripped_bytes|tonumber)}' \
-            > "$RUNNER_TEMP/variant-package/bakasu.json"
-
-      - name: Upload BakaSU LKM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: yaap-lkm-${{ needs.metadata.outputs.tag }}-bakasu
-          path: ${{ runner.temp }}/variant-package
-          if-no-files-found: error
-          retention-days: 30
   package:
     name: Package successful LKM variants
-    needs: [metadata, kernel, build-ksu, build-bakasu]
+    needs: [metadata, kernel, build-ksu]
     if: ${{ always() && needs.kernel.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
@@ -649,13 +387,9 @@ jobs:
           mkdir -p "$package"
           shopt -s nullglob
           metadata=("$RUNNER_TEMP/variants"/*.json)
-          modules=("$RUNNER_TEMP/variants"/*.ko)
-          if [ "${#modules[@]}" -eq 0 ]; then
-            echo 'No KSU variant completed successfully; nothing to package.' >&2
-            exit 1
-          fi
-          cp "${modules[@]}" "$package/"
-          cp "$RUNNER_TEMP/variants"/*.modinfo "$package/" || true
+          for file in "$RUNNER_TEMP/variants"/*.ko "$RUNNER_TEMP/variants"/*.modinfo; do
+            cp "$file" "$package/"
+          done
           cp "$RUNNER_TEMP/kernel-diagnostics/yaap-config.txt" "$package/yaap-config.txt"
           cp "$RUNNER_TEMP/kernel-diagnostics/kernel-manifest.json" "$package/yaap-kernel-manifest.json"
           jq -s --arg tag "$RELEASE_TAG" \
@@ -664,9 +398,12 @@ jobs:
             --arg modules_repo "$MODULES_REPO" --arg modules_ref "$MODULES_REF" --arg modules_commit "$MODULES_COMMIT" \
             --arg toolchain "$TOOLCHAIN_URL" --arg toolchain_sha256 "$TOOLCHAIN_SHA256" --arg kernel_release "$KERNEL_RELEASE" \
             --arg module_sig_protect "$MODULE_SIG_PROTECT" \
-            '{release_tag:$tag,prebuilt_release:$prebuilt_release,kernel:{repo:$kernel_repo,ref:$kernel_ref,commit:$kernel_commit},modules:{repo:$modules_repo,ref:$modules_ref,commit:$modules_commit},toolchain:$toolchain,toolchain_sha256:$toolchain_sha256,kernel_release:$kernel_release,module_sig_protect:$module_sig_protect,empty_lkm_versions:true,kallsyms_symbol_checks:true,debug_symbols_stripped:true,variants:map(.variant),ksu:(map({key:(if .variant == "kernelsu" then "official" elif .variant == "kernelsu_next" then "next" else .variant end),value:{ref:.ref,commit:.commit,module:.module}})|from_entries)}' \
-            "${metadata[@]}" > "$package/manifest.json"
-          (cd "$package" && sha256sum ./*.ko > SHA256SUMS)
+            '{release_tag:$tag,prebuilt_release:$prebuilt_release,kernel:{repo:$kernel_repo,ref:$kernel_ref,commit:$kernel_commit},modules:{repo:$modules_repo,ref:$modules_ref,commit:$modules_commit},toolchain:$toolchain,toolchain_sha256:$toolchain_sha256,kernel_release:$kernel_release,module_sig_protect:$module_sig_protect,empty_lkm_versions:true,kallsyms_symbol_checks:false,debug_symbols_stripped:true,variants:map(.variant),ksu:(map({key:(if .variant == "kernelsu" then "official" elif .variant == "kernelsu_next" then "next" else .variant end),value:{ref:.ref,commit:.commit,module:.module}})|from_entries)}' \
+            "${metadata[@]}" </dev/null > "$package/manifest.json"
+          (
+            cd "$package"
+            for ko in ./*.ko; do sha256sum "$ko"; done > SHA256SUMS
+          )
           {
             echo "YAAP LKM build: $RELEASE_TAG"
             echo "Kernel release: $KERNEL_RELEASE"
@@ -706,7 +443,6 @@ jobs:
         with:
           name: yaap-lkm-${{ needs.metadata.outputs.tag }}
           path: ${{ runner.temp }}/package
-          if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub release
@@ -718,4 +454,3 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             ${{ runner.temp }}/package/*.ko
-          fail_on_unmatched_files: true

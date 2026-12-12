@@ -9,7 +9,7 @@ This repository builds four loadable KernelSU modules against the YAAP OnePlus S
 
 Start **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose one variant or `all`. A single job downloads and shares the prebuilt kernel context from the [latest YAAP kernel release](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases). Each selected variant checks out the kernel and modules commits recorded in that release manifest and builds its own LKM. A failure in one variant does not cancel the others.
 
-The combined Actions artifact contains the successful `.ko` files with debug symbols stripped, their `SHA256SUMS`, the build manifest, the YAAP configuration and the upstream kernel manifest. When publishing is enabled, **Frieren Kernel Release** includes the available `.ko` files. If every selected variant fails, the package records an empty variant list and the release can contain only the build notes.
+The combined Actions artifact contains the successful `.ko` files with debug symbols stripped, their `SHA256SUMS`, the build manifest, the YAAP configuration and the upstream kernel manifest. When publishing is enabled, **LKM Release** includes the available `.ko` files. If every selected variant fails, the package records an empty variant list and the release can contain only the build notes.
 
 ## Loading the module
 

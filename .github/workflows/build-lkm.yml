@@ -450,7 +450,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.metadata.outputs.tag }}
-          name: Frieren Kernel Release
+          name: LKM Release
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             ${{ runner.temp }}/package/*.ko

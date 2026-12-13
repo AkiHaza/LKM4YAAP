@@ -3,16 +3,6 @@ name: Build YAAP KernelSU LKM
 on:
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: Release tag, or auto for UTC date plus run number
-        required: false
-        default: auto
-        type: string
-      publish_release:
-        description: Publish the available .ko files as a GitHub release
-        required: false
-        default: true
-        type: boolean
       variant:
         description: Build one KernelSU variant or all variants
         required: true
@@ -24,6 +14,16 @@ on:
           - kernelsu_next
           - bakasu
           - kowx712
+      release_tag:
+        description: Release tag, or auto for UTC date plus run number
+        required: false
+        default: auto
+        type: string
+      publish_release:
+        description: Publish the available .ko files as a GitHub release
+        required: false
+        default: true
+        type: boolean
 permissions:
   contents: write
 

@@ -354,6 +354,9 @@ jobs:
     needs: [metadata, kernel, build-ksu]
     if: ${{ always() && needs.kernel.result == 'success' }}
     runs-on: ubuntu-24.04
+    outputs:
+      module_count: ${{ steps.bundle.outputs.module_count }}
+      release_url: ${{ steps.publish.outputs.url }}
     steps:
       - name: Download successful LKM artifacts
         uses: actions/download-artifact@v4
@@ -369,6 +372,7 @@ jobs:
           path: ${{ runner.temp }}/kernel-diagnostics
 
       - name: Package available variants
+        id: bundle
         env:
           RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
           SELECTED_VARIANT: ${{ inputs.variant }}
@@ -390,6 +394,8 @@ jobs:
           for file in "$RUNNER_TEMP/variants"/*.ko "$RUNNER_TEMP/variants"/*.modinfo; do
             cp "$file" "$package/"
           done
+          modules=("$package"/*.ko)
+          echo "module_count=${#modules[@]}" >> "$GITHUB_OUTPUT"
           cp "$RUNNER_TEMP/kernel-diagnostics/yaap-config.txt" "$package/yaap-config.txt"
           cp "$RUNNER_TEMP/kernel-diagnostics/kernel-manifest.json" "$package/yaap-kernel-manifest.json"
           jq -s --arg tag "$RELEASE_TAG" \
@@ -446,6 +452,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub release
+        id: publish
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
@@ -454,3 +461,109 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             ${{ runner.temp }}/package/*.ko
+
+  notify:
+    name: Notify Telegram
+    needs: [metadata, kernel, build-ksu, package]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: read
+    steps:
+      - name: Send group build summary
+        uses: actions/github-script@v8
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SELECTED: ${{ inputs.variant }}
+          METADATA_RESULT: ${{ needs.metadata.result }}
+          KERNEL_RESULT: ${{ needs.kernel.result }}
+          MATRIX_RESULT: ${{ needs.build-ksu.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+          MODULE_COUNT: ${{ needs.package.outputs.module_count }}
+          RELEASE_URL: ${{ needs.package.outputs.release_url }}
+        with:
+          script: |
+            const e = process.env;
+            if (!e.TELEGRAM_BOT_TOKEN || !e.TELEGRAM_CHAT_ID) {
+              await core.summary.addRaw('Telegram skipped: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Actions secrets.').write();
+              return;
+            }
+            const names = {kernelsu: 'KernelSU', kernelsu_next: 'KernelSU-Next', kowx712: 'KowSU', bakasu: 'BakaSU'};
+            const selected = Object.keys(names).filter(v => e.SELECTED === 'all' || e.SELECTED === v);
+            const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+            const jobs = new Map();
+            const blocked = e.METADATA_RESULT !== 'success' || e.KERNEL_RESULT !== 'success';
+            if (!blocked) {
+              try {
+                // A failed-jobs rerun can reuse successful jobs from earlier attempts.
+                for (let n = Number(e.GITHUB_RUN_ATTEMPT); n > 0 && jobs.size < selected.length; n--) {
+                  const rows = await github.paginate('GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs', {
+                    ...context.repo, run_id: context.runId, attempt_number: n, per_page: 100
+                  });
+                  for (const v of selected) {
+                    const row = rows.find(j => j.name === `Build ${v} LKM`);
+                    if (row && !jobs.has(v)) jobs.set(v, row);
+                  }
+                }
+              } catch { core.warning('Could not read all matrix job results.'); }
+            }
+
+            let ota = '暂未获取';
+            try {
+              const res = await fetch('https://raw.githubusercontent.com/yaap/ota-info/full-signed-1/waffle/waffle.json', {signal: AbortSignal.timeout(10000)});
+              if (!res.ok) throw new Error();
+              const {response} = await res.json();
+              const dates = response.map(r => r.filename?.match(/-waffle-(\d{8})\.zip$/)?.[1]).filter(Boolean);
+              if (!dates.length) throw new Error();
+              ota = dates.sort().at(-1);
+            } catch { core.warning('Latest waffle OTA is unavailable.'); }
+
+            const good = [], details = [];
+            let uncertain = false;
+            for (const v of blocked ? [] : selected) {
+              const row = jobs.get(v);
+              const state = row?.conclusion || (e.MATRIX_RESULT === 'success' ? 'success' : 'unknown');
+              if (state === 'success') { good.push(names[v]); continue; }
+              const compileFailed = row?.steps?.some(s => s.name === 'Build selected KernelSU LKM' && s.conclusion === 'failure');
+              const [icon, label] = {failure: ['❌', compileFailed ? '编译失败' : '构建任务失败'], cancelled: ['⏹', '已取消'],
+                timed_out: ['⏱', '超时'], skipped: ['⏭', '未运行']}[state] || ['❔', '状态未知'];
+              if (icon === '❔') uncertain = true;
+              details.push(`${icon} ${names[v]}：${label}`);
+            }
+            let title = 'YAAP LKM Release';
+            if (blocked) {
+              const stage = e.METADATA_RESULT !== 'success' ? '构建参数准备' : '共享内核准备';
+              const result = e.METADATA_RESULT !== 'success' ? e.METADATA_RESULT : e.KERNEL_RESULT;
+              title += ' · 构建未开始';
+              details.push(`${stage}${({cancelled:'已取消', skipped:'被跳过'})[result] || '失败'}，变体未开始构建。`);
+            } else if (uncertain || !selected.length) title += ' · 构建状态未完全获取';
+            else if (good.length === selected.length) title += '!';
+            else title += ` · ${good.length ? '部分成功' : '无成功变体'}（${good.length}/${selected.length}）`;
+            if (good.length) details.unshift('✅ ' + good.join('、'));
+
+            const run = `${e.GITHUB_SERVER_URL}/${e.GITHUB_REPOSITORY}/actions/runs/${context.runId}/attempts/${e.GITHUB_RUN_ATTEMPT}`;
+            const release = e.PACKAGE_RESULT === 'success' && Number(e.MODULE_COUNT) > 0 && e.RELEASE_URL;
+            const parts = [`<b>${title}</b>`, `分支：<code>${escape(e.GITHUB_REF_NAME)}</code> · <a href="${escape(run)}">构建 #${e.GITHUB_RUN_NUMBER}</a>`,
+              `<b>构建情况：</b>\n<blockquote>${details.join('\n') || '没有可报告的变体'}</blockquote>`, `<b>YAAP 最新 OTA：</b> ${ota}`];
+            if (release) parts.push(`<a href="${escape(release)}">Download</a>`);
+            else if (e.PACKAGE_RESULT === 'failure') parts.push('⚠️ 打包或发布失败，详见构建日志。');
+            else if (e.PACKAGE_RESULT === 'cancelled') parts.push('⏹ 打包或发布已取消。');
+            parts.push('#YAAP #LKM');
+            try {
+              const res = await fetch(`https://api.telegram.org/bot${e.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+                method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({chat_id:e.TELEGRAM_CHAT_ID, message_thread_id:8, text:parts.join('\n\n'), parse_mode:'HTML',
+                  link_preview_options: release ? {url:release, show_above_text:false} : {is_disabled:true}})
+              });
+              if (!res.ok || !(await res.json()).ok) throw new Error(String(res.status));
+            } catch (error) {
+              const code = /^\d{3}$/.test(error.message) ? ' (HTTP ' + error.message + ')' : '';
+              const note = 'Telegram delivery not confirmed' + code + '. Check the bot token, chat ID and group permissions.';
+              core.warning(note);
+              await core.summary.addRaw(note).write();
+              return;
+            }
+            await core.summary.addRaw('Telegram build summary sent.').write();

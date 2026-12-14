@@ -11,6 +11,15 @@ Start **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose one vari
 
 The combined Actions artifact contains the successful `.ko` files with debug symbols stripped, their `SHA256SUMS`, the build manifest, the YAAP configuration and the upstream kernel manifest. When publishing is enabled, **LKM Release** includes the available `.ko` files. If every selected variant fails, the package records an empty variant list and the release can contain only the build notes.
 
+## Telegram build notifications
+
+Add your existing bot to the destination group and allow it to send messages. In the GitHub repository, open **Settings → Secrets and variables → Actions → New repository secret** and add:
+
+- `TELEGRAM_BOT_TOKEN` — the token issued by @BotFather.
+- `TELEGRAM_CHAT_ID` — the group's numeric Bot API chat ID. For example, a private supergroup message link `https://t.me/c/1234567890/42` corresponds to `-1001234567890`. Use a message link from the destination group, not an invite link or the bot's own ID.
+
+Each workflow run sends one text summary after the selected variants and packaging finish. It links to the build log and, when a release containing modules was published, to that release. The OTA date comes from the ZIP filename in the current [waffle OTA feed](https://github.com/yaap/ota-info/blob/full-signed-1/waffle/waffle.json) at notification time. If that lookup fails, the message still reports the build results. No files are sent to Telegram. Missing secrets skip delivery; the **Notify Telegram** job summary records the outcome without changing the build result.
+
 ## Loading the module
 
 Use the Manager belonging to the selected KernelSU fork and choose its LKM/module installation flow. Alternatively, upload the matching raw `.ko` in `E:\Code\ksupatcher` and use ksupatcher to patch `init_boot.img`. Do not install more than one of the four modules in the same boot image.

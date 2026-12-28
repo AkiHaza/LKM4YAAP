@@ -7,7 +7,7 @@ This repository builds four loadable KernelSU modules against the YAAP OnePlus S
 - `bakasu.ko`: [BakaSU](https://github.com/Baka-SU/BakaSU)
 - `kowx712.ko`: `KOWX712/KernelSU`
 
-Start **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose one variant or `all`. A single job downloads and shares the prebuilt kernel context from the [latest YAAP kernel release](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases). Each selected variant checks out the kernel and modules commits recorded in that release manifest and builds its own LKM. A failure in one variant does not cancel the others.
+Start **Actions -> Build YAAP KernelSU LKM -> Run workflow** and choose one variant or `all`. Set `prebuilt_tag` to a specific YAAP kernel release, or leave it empty for the [latest release](https://github.com/AkiHaza/android_kernel_oneplus_sm8650/releases). The upstream prebuild workflow dispatches `all` with the exact tag it just published. This input selects the kernel context, not the output LKM `release_tag`. A single job downloads and shares the selected context. Each selected variant checks out the kernel and modules commits recorded in that release manifest and builds its own LKM. A failure in one variant does not cancel the others.
 
 The combined Actions artifact contains the successful `.ko` files with debug symbols stripped, their `SHA256SUMS`, the build manifest, the YAAP configuration and the upstream kernel manifest. When publishing is enabled, **LKM Release** includes the available `.ko` files. If every selected variant fails, the package records an empty variant list and the release can contain only the build notes.
 

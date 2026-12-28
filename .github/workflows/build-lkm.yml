@@ -1,4 +1,5 @@
 name: Build YAAP KernelSU LKM
+run-name: ${{ inputs.prebuilt_tag != '' && format('YAAP prebuild {0}', inputs.prebuilt_tag) || 'Build YAAP KernelSU LKM' }}
 
 on:
   workflow_dispatch:
@@ -18,6 +19,11 @@ on:
         description: Release tag, or auto for UTC date plus run number
         required: false
         default: auto
+        type: string
+      prebuilt_tag:
+        description: Exact YAAP prebuild release tag, or empty to use the latest release
+        required: false
+        default: ''
         type: string
       publish_release:
         description: Publish the available .ko files as a GitHub release
@@ -78,7 +84,7 @@ jobs:
           echo "variant_matrix=$variant_matrix" >> "$GITHUB_OUTPUT"
 
   kernel:
-    name: Restore YAAP kernel context from latest release
+    name: Restore YAAP kernel context from specified or latest release
     needs: metadata
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -101,22 +107,52 @@ jobs:
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_PREBUILT_TAG: ${{ inputs.prebuilt_tag }}
         run: |
           set -euxo pipefail
           release_json="$RUNNER_TEMP/kernel-release.json"
           release_dir="$RUNNER_TEMP/kernel-release"
           mkdir -p "$release_dir"
+          if [ -n "$REQUESTED_PREBUILT_TAG" ]; then
+            if [[ "$REQUESTED_PREBUILT_TAG" =~ ^yaap-kbuild-v1-([0-9a-f]{12})-([0-9a-f]{12})$ ]]; then
+              expected_kernel_sha="${BASH_REMATCH[1]}"
+              expected_modules_sha="${BASH_REMATCH[2]}"
+            else
+              echo "Invalid prebuilt release tag: $REQUESTED_PREBUILT_TAG" >&2
+              exit 1
+            fi
+            release_endpoint="https://api.github.com/repos/AkiHaza/android_kernel_oneplus_sm8650/releases/tags/$REQUESTED_PREBUILT_TAG"
+          else
+            release_endpoint="https://api.github.com/repos/AkiHaza/android_kernel_oneplus_sm8650/releases/latest"
+          fi
           curl --fail --location --retry 5 --retry-all-errors \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/AkiHaza/android_kernel_oneplus_sm8650/releases/latest \
+            "$release_endpoint" \
             -o "$release_json"
           prebuilt_release="$(jq -r '.tag_name' "$release_json")"
+          if [ -n "$REQUESTED_PREBUILT_TAG" ] &&
+            ! jq -e --arg tag "$REQUESTED_PREBUILT_TAG" '.tag_name == $tag' "$release_json" >/dev/null; then
+            echo "Requested release tag $REQUESTED_PREBUILT_TAG but API returned $prebuilt_release" >&2
+            exit 1
+          fi
           for asset in manifest.json yaap-config.txt yaap-kernel-context.tar.gz; do
             asset_url="$(jq -r --arg name "$asset" 'first(.assets[] | select(.name == $name) | .browser_download_url)' "$release_json")"
             curl --fail --location --retry 5 --retry-all-errors \
               -o "$release_dir/$asset" -- "$asset_url"
           done
+          if [ -n "$REQUESTED_PREBUILT_TAG" ] && ! jq -e \
+            --arg kernel_sha "$expected_kernel_sha" --arg modules_sha "$expected_modules_sha" '
+              def matches_sha($prefix): strings | test("\\A" + $prefix + "[0-9a-f]{28}\\z");
+              .schema == 1 and
+              .kernel.repo == "AkiHaza/android_kernel_oneplus_sm8650" and
+              .modules.repo == "AkiHaza/android_kernel_oneplus_sm8650-modules" and
+              (.kernel.commit | matches_sha($kernel_sha)) and
+              (.modules.commit | matches_sha($modules_sha))
+            ' "$release_dir/manifest.json" >/dev/null; then
+            echo "Invalid manifest for $REQUESTED_PREBUILT_TAG. Expected schema 1, matching kernel and modules repositories, and 40-digit lowercase hex commit SHAs matching the tag." >&2
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/context-check"
           tar -xzf "$release_dir/yaap-kernel-context.tar.gz" -C "$RUNNER_TEMP/context-check"
           test -s "$RUNNER_TEMP/context-check/yaap-out/Module.symvers"
